@@ -1,16 +1,30 @@
 import Queue from 'yocto-queue';
 
+// Error thrown when a limited function times out
+export class TimeoutError extends Error {
+	constructor(message, originalError) {
+		super(message);
+		this.name = 'TimeoutError';
+		this.originalError = originalError;
+	}
+}
+
 export default function pLimit(concurrency) {
 	let rejectOnClear = false;
+	let timeout = 0;
 
 	if (typeof concurrency === 'object') {
-		({concurrency, rejectOnClear = false} = concurrency);
+		({concurrency, rejectOnClear = false, timeout = 0} = concurrency);
 	}
 
 	validateConcurrency(concurrency);
 
 	if (typeof rejectOnClear !== 'boolean') {
 		throw new TypeError('Expected `rejectOnClear` to be a boolean');
+	}
+
+	if (typeof timeout !== 'number' || timeout < 0) {
+		throw new TypeError('Expected `timeout` to be a non-negative number');
 	}
 
 	const queue = new Queue();
@@ -30,18 +44,27 @@ export default function pLimit(concurrency) {
 	};
 
 	const run = async (function_, resolve, arguments_) => {
-		// Execute the function and capture the result promise
-		const result = (async () => function_(...arguments_))();
+		// Execute the function with optional timeout
+		const execute = () => function_(...arguments_);
 
-		// Resolve immediately with the promise (don't wait for completion)
+		let result;
+		if (timeout > 0) {
+			// Wrap with Promise.race for timeout enforcement
+			result = await Promise.race([
+				execute(),
+				new Promise((_, reject) => {
+					setTimeout(
+						() => reject(new TimeoutError(`Limited function timed out after ${timeout}ms`, undefined)),
+						timeout,
+					);
+				}),
+			]);
+		} else {
+			result = await execute();
+		}
+
+		// Resolve immediately with the result
 		resolve(result);
-
-		// Wait for the function to complete (success or failure)
-		// We catch errors here to prevent unhandled rejections,
-		// but the original promise rejection is preserved for the caller
-		try {
-			await result;
-		} catch {}
 
 		// Decrement active count and process next queued function
 		next();
